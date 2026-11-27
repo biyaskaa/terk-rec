@@ -72,32 +72,99 @@ def test_readers_docx_and_pdf():
         assert "Второй" in read_text_file(p)
 
 
-def test_storage_roundtrip():
-    os.environ["APPDATA"] = tempfile.mkdtemp()
-    # soundfile может отсутствовать в окружении проверки — тогда пропускаем запись wav
+def _ensure_soundfile():
+    """Локально soundfile может отсутствовать — подставляем простую замену на wave."""
     try:
         import soundfile  # noqa: F401
-    except Exception:
         return
-    from terk_rec.storage import Profile, load_profile
+    except Exception:
+        pass
+    import types
+    import wave
+
+    mod = types.ModuleType("soundfile")
+
+    def write(path, data, sr, subtype="PCM_16"):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(np.asarray(data, dtype=np.int16).tobytes())
+
+    mod.write = write
+    sys.modules["soundfile"] = mod
+
+
+def _profile(d):
+    from terk_rec.storage import Profile
+
+    return Profile(
+        speaker="Аслан", gender="m", age="mid", lang="blk", source_file="x.txt",
+        wav_dir=str(Path(d) / "wavs"), text_dir=str(Path(d) / "texts"),
+        phrases=["Первая фраза.", "Вторая | фраза.", "Третья фраза."],
+    )
+
+
+def test_storage_roundtrip():
+    os.environ["APPDATA"] = tempfile.mkdtemp()
+    _ensure_soundfile()
+    from terk_rec.storage import load_profile, list_profiles
 
     with tempfile.TemporaryDirectory() as d:
-        prof = Profile(
-            speaker="Аслан", gender="m", age="mid", lang="blk", source_file="x.txt",
-            wav_dir=str(Path(d) / "wavs"), text_dir=str(Path(d) / "texts"),
-            phrases=["Первая фраза.", "Вторая | фраза."],
-        )
+        prof = _profile(d)
         audio = (np.random.randn(44100) * 3000).astype(np.int16)
         prof.save_take(1, audio)
+        prof.save_take(0, audio)
         prof.save()
         assert prof.wav_path(1).is_file() and prof.txt_path(1).is_file()
         again = load_profile(prof.path())
-        assert again.done == [1]
-        assert again.next_pending(0) == 0
-        meta = (Path(d) / "texts" / "metadata.csv").read_text(encoding="utf-8")
-        assert meta.startswith("blk_aslan_m_mid_00002|Вторая фраза.|Вторая фраза.")
+        assert again.done == [0, 1] and again.phrases == prof.phrases
+        assert again.next_pending(0) == 2
+        meta = prof.meta_path().read_text(encoding="utf-8").splitlines()
+        assert meta[0] == "blk_aslan_m_mid_00002|Вторая фраза.|Вторая фраза."  # дописывается по мере записи
+        assert len(meta) == 2
+        light = list_profiles()[0]
+        assert light.phrases == [] and light.count() == 3 and light.done == [0, 1]
+        # на диске прогресс отдельно от фраз
+        assert "phrases" not in prof.path().read_text(encoding="utf-8")
         prof.delete_take(1)
         assert not prof.wav_path(1).exists()
+        assert len(prof.meta_path().read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_apply_edit_renames_and_moves():
+    os.environ["APPDATA"] = tempfile.mkdtemp()
+    _ensure_soundfile()
+    with tempfile.TemporaryDirectory() as d:
+        prof = _profile(d)
+        audio = (np.random.randn(44100) * 3000).astype(np.int16)
+        prof.save_take(0, audio)
+        old_wav = prof.wav_path(0)
+        old_meta = prof.meta_path()
+        moved = prof.apply_edit("Тимур", "f", "young", "KRC", str(Path(d) / "w2"), str(Path(d) / "t2"), "")
+        assert moved == 2
+        assert not old_wav.exists() and not old_meta.exists()
+        assert prof.wav_path(0).name == "krc_timur_f_young_00001.wav" and prof.wav_path(0).is_file()
+        assert prof.txt_path(0).is_file() and prof.meta_path().is_file()
+        # конфликт имён: откат, ничего не ломается
+        other = _profile(d)
+        other.save_take(0, audio)
+        try:
+            prof.apply_edit("Аслан", "m", "mid", "blk", other.wav_dir, other.text_dir, "")
+        except FileExistsError:
+            pass
+        else:
+            raise AssertionError("ожидали FileExistsError")
+        assert prof.speaker == "Тимур" and prof.wav_path(0).is_file()
+
+
+def test_theme_stylesheet():
+    from terk_rec.theme import PALETTES, stylesheet
+
+    for pal in PALETTES.values():
+        css = stylesheet(pal)
+        assert "$" not in css and pal["accent"] in css
+        assert (Path(__file__).resolve().parents[1] / "assets" / pal["image"]).is_file()
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --windowed
           --name TerkRec
+          --add-data "assets;assets"
           --collect-data sounddevice
           --collect-binaries sounddevice
           --collect-binaries soundfile
